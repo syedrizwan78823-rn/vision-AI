@@ -174,6 +174,16 @@ camera_label = tk.Label(
 )
 
 camera_label.pack(padx=5, pady=5)
+# Object Counter
+counter_label = tk.Label(
+    camera_frame,
+    text="Total Objects: 0",
+    font=("Arial", 14, "bold"),
+    fg="white",
+    bg="#111111"
+)
+
+counter_label.pack(pady=10)
 
 back_button = tk.Button(
     camera_frame,
@@ -268,6 +278,7 @@ def update_frame():
     annotated_frame = results[0].plot()
 
     object_count = len(results[0].boxes)
+    counter_label.configure(text=f"Total Objects: {object_count}")
 
     cv2.putText(
         annotated_frame,
