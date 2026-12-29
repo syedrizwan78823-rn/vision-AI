@@ -2,6 +2,7 @@ import tkinter as tk
 from tkinter import filedialog
 import cv2
 from ultralytics import YOLO
+from PIL import Image, ImageTk
 
 # ================= MAIN WINDOW =================
 
@@ -16,6 +17,10 @@ CARD = "#151515"
 WHITE = "#FFFFFF"
 GREY = "#A0A0A0"
 DARK_GREY = "#303030"
+
+model = YOLO("yolo26n.pt")
+cap = None
+camera_running = False
 
 
 # ================= HEADER =================
@@ -55,7 +60,7 @@ heading = tk.Label(
     fg=WHITE,
     bg=BG
 )
-heading.pack(pady=(55, 10))
+heading.pack(pady=(35, 10))
 
 subtitle = tk.Label(
     main,
@@ -64,10 +69,7 @@ subtitle = tk.Label(
     fg=GREY,
     bg=BG
 )
-subtitle.pack(pady=(0, 35))
-
-
-# ================= STATUS =================
+subtitle.pack(pady=(0, 20))
 
 status = tk.Label(
     main,
@@ -76,7 +78,7 @@ status = tk.Label(
     fg=WHITE,
     bg=BG
 )
-status.pack(pady=(0, 35))
+status.pack(pady=(0, 20))
 
 
 # ================= BUTTON CARDS =================
@@ -95,35 +97,33 @@ def create_card(icon, title, description, button_text):
         highlightthickness=1,
         highlightbackground=DARK_GREY
     )
+
     card.pack(side="left", padx=12)
     card.pack_propagate(False)
 
-    icon_label = tk.Label(
+    tk.Label(
         card,
         text=icon,
         font=("Arial", 35),
         fg=WHITE,
         bg=CARD
-    )
-    icon_label.pack(pady=(25, 10))
+    ).pack(pady=(25, 10))
 
-    title_label = tk.Label(
+    tk.Label(
         card,
         text=title,
         font=("Arial", 16, "bold"),
         fg=WHITE,
         bg=CARD
-    )
-    title_label.pack(pady=5)
+    ).pack(pady=5)
 
-    desc_label = tk.Label(
+    tk.Label(
         card,
         text=description,
         font=("Arial", 9),
         fg=GREY,
         bg=CARD
-    )
-    desc_label.pack(pady=5)
+    ).pack(pady=5)
 
     button = tk.Button(
         card,
@@ -139,9 +139,9 @@ def create_card(icon, title, description, button_text):
         width=19,
         pady=10
     )
+
     button.pack(pady=18)
 
-    # Hover effects
     def enter(event):
         button.configure(bg="#D0D0D0")
         card.configure(highlightbackground=WHITE)
@@ -156,50 +156,150 @@ def create_card(icon, title, description, button_text):
     return button
 
 
+# ================= CAMERA DISPLAY =================
+
+camera_frame = tk.Frame(
+    main,
+    bg="#111111",
+    highlightbackground="#333333",
+    highlightthickness=1
+)
+
+camera_label = tk.Label(
+    camera_frame,
+    bg="#111111",
+    text="Camera Feed Will Appear Here",
+    fg=WHITE,
+    font=("Arial", 16)
+)
+
+camera_label.pack(padx=5, pady=5)
+
+back_button = tk.Button(
+    camera_frame,
+    text="BACK TO MENU",
+    font=("Arial", 10, "bold"),
+    bg=WHITE,
+    fg="#080808",
+    relief="flat",
+    cursor="hand2",
+    padx=20,
+    pady=8
+)
+
+
 # ================= WEBCAM DETECTION =================
+
+def stop_webcam():
+
+    global cap, camera_running
+
+    camera_running = False
+
+    if cap is not None:
+        cap.release()
+        cap = None
+
+    camera_frame.pack_forget()
+
+    camera_label.configure(
+        image="",
+        text="Camera Feed Will Appear Here"
+    )
+
+    camera_label.imgtk = None
+
+    back_button.pack_forget()
+
+    heading.pack(pady=(35, 10))
+    subtitle.pack(pady=(0, 20))
+    status.pack(pady=(0, 20))
+    cards_frame.pack(pady=5)
+
+    status.configure(text="●  SYSTEM READY")
+
 
 def open_webcam():
 
-    model = YOLO("yolo26n.pt")
+    global cap, camera_running
+
+    if camera_running:
+        return
 
     cap = cv2.VideoCapture(0)
 
     if not cap.isOpened():
         print("Cannot access webcam")
+        cap.release()
+        cap = None
         return
 
-    while True:
+    heading.pack_forget()
+    subtitle.pack_forget()
+    status.pack_forget()
+    cards_frame.pack_forget()
 
-        ret, frame = cap.read()
+    camera_frame.pack(pady=15)
 
-        if not ret:
-            break
+    back_button.pack(pady=10)
 
-        results = model.predict(frame, verbose=False)
+    camera_running = True
 
-        annotated_frame = results[0].plot()
+    status.configure(text="●  CAMERA ACTIVE")
 
-        object_count = len(results[0].boxes)
+    update_frame()
 
-        cv2.putText(
-            annotated_frame,
-            f"Objects Count: {object_count}",
-            (20, 40),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1,
-            (0, 255, 0),
-            2
-        )
 
-        cv2.imshow("VISION AI - Live Detection", annotated_frame)
+def update_frame():
 
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+    global cap, camera_running
 
-    cap.release()
-    cv2.destroyAllWindows()
+    if not camera_running or cap is None:
+        return
 
-    # ================= VIDEO DETECTION =================
+    ret, frame = cap.read()
+
+    if not ret:
+        stop_webcam()
+        return
+
+    results = model.predict(frame, verbose=False)
+
+    annotated_frame = results[0].plot()
+
+    object_count = len(results[0].boxes)
+
+    cv2.putText(
+        annotated_frame,
+        f"Objects Count: {object_count}",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (0, 255, 0),
+        2
+    )
+
+    frame_rgb = cv2.cvtColor(
+        annotated_frame,
+        cv2.COLOR_BGR2RGB
+    )
+
+    frame_rgb = cv2.resize(frame_rgb, (640, 360))
+
+    img = Image.fromarray(frame_rgb)
+
+    imgtk = ImageTk.PhotoImage(image=img)
+
+    camera_label.imgtk = imgtk
+    camera_label.configure(image=imgtk, text="")
+
+    root.after(10, update_frame)
+
+
+back_button.configure(command=stop_webcam)
+
+
+# ================= VIDEO DETECTION =================
 
 def upload_video():
 
@@ -213,16 +313,15 @@ def upload_video():
     if not video_path:
         return
 
-    model = YOLO("yolo26n.pt")
-    cap = cv2.VideoCapture(video_path)
+    cap_video = cv2.VideoCapture(video_path)
 
-    if not cap.isOpened():
+    if not cap_video.isOpened():
         print("Cannot open video")
         return
 
     while True:
 
-        ret, frame = cap.read()
+        ret, frame = cap_video.read()
 
         if not ret:
             break
@@ -248,10 +347,11 @@ def upload_video():
         if cv2.waitKey(1) & 0xFF == ord('q'):
             break
 
-    cap.release()
+    cap_video.release()
     cv2.destroyAllWindows()
 
-    # ================= IMAGE DETECTION =================
+
+# ================= IMAGE DETECTION =================
 
 def upload_image():
 
@@ -264,8 +364,6 @@ def upload_image():
 
     if not image_path:
         return
-
-    model = YOLO("yolo26n.pt")
 
     image = cv2.imread(image_path)
 
@@ -295,10 +393,8 @@ def upload_image():
     cv2.destroyAllWindows()
 
 
+# ================= CREATE CARDS =================
 
-
-
-# Three cards
 webcam_btn = create_card(
     "◉",
     "Live Webcam",
@@ -320,9 +416,13 @@ image_btn = create_card(
     "UPLOAD IMAGE"
 )
 
+
+# ================= BUTTON CONNECTIONS =================
+
 webcam_btn.config(command=open_webcam)
 video_btn.config(command=upload_video)
 image_btn.config(command=upload_image)
+
 
 # ================= FOOTER =================
 
@@ -337,8 +437,26 @@ footer_text = tk.Label(
     fg=GREY,
     bg="#111111"
 )
+
 footer_text.pack(pady=18)
 
+
+# ================= CLOSE APPLICATION =================
+
+def close_application():
+
+    global cap, camera_running
+
+    camera_running = False
+
+    if cap is not None:
+        cap.release()
+
+    cv2.destroyAllWindows()
+    root.destroy()
+
+
+root.protocol("WM_DELETE_WINDOW", close_application)
 
 # ================= RUN =================
 
