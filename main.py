@@ -1,9 +1,15 @@
+import sys
+from pathlib import Path
+BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 import tkinter as tk
 from tkinter import filedialog
 from collections import Counter
 from datetime import datetime
 import json
+import csv
 from pathlib import Path
+import time
+import threading
 
 import cv2
 from ultralytics import YOLO
@@ -24,28 +30,55 @@ WHITE = "#FFFFFF"
 GREY = "#A0A0A0"
 DARK_GREY = "#303030"
 
-model = YOLO("yolo26n.pt")
+model = YOLO(str(BASE_DIR / "yolo26n.pt"))
+
+CONFIDENCE_THRESHOLD = 0.25
+confidence_var = tk.IntVar(value=25)
+
+confidence_text = tk.StringVar(
+    value="Confidence Threshold: 25%"
+)
+
+
+def update_confidence(value):
+    global CONFIDENCE_THRESHOLD
+
+    CONFIDENCE_THRESHOLD = int(float(value)) / 100
+
+    confidence_text.set(
+        f"Confidence Threshold: {int(float(value))}%"
+    )
+
+
+# ================= VARIABLES =================
 
 cap = None
 camera_running = False
 camera_job = None
-
-# ================= VIDEO VARIABLES =================
 
 video_cap = None
 video_running = False
 video_job = None
 video_path = None
 video_fps = 30
+video_frame_index = 0
+
+video_worker_busy = False
+video_state_lock = threading.Lock()
+
+video_latest_boxes = []
+video_latest_stats = {}
+video_latest_total = 0
+
+video_result_version = 0
+video_displayed_result_version = -1
+video_generation = 0
 
 video_peak_stats = Counter()
 video_peak_total = 0
 video_started_at = None
 
-# ================= DETECTION HISTORY =================
-
 HISTORY_FILE = Path("detection_history.json")
-
 detection_history = []
 
 session_peak_stats = Counter()
@@ -56,7 +89,6 @@ session_started_at = None
 # ================= HISTORY FUNCTIONS =================
 
 def load_detection_history():
-
     global detection_history
 
     if HISTORY_FILE.exists():
@@ -69,7 +101,6 @@ def load_detection_history():
 
 
 def save_detection_history():
-
     try:
         with open(HISTORY_FILE, "w") as file:
             json.dump(detection_history, file, indent=4)
@@ -79,7 +110,6 @@ def save_detection_history():
 
 
 def save_current_session():
-
     global session_started_at
     global session_peak_stats, session_peak_total
 
@@ -101,6 +131,67 @@ def save_current_session():
 
 
 load_detection_history()
+
+#================== EXPORT HISTORY =================
+
+def export_history():
+
+    if not detection_history:
+        print("No detection history to export.")
+        return
+
+    file_path = filedialog.asksaveasfilename(
+        title="Export Detection History",
+        defaultextension=".csv",
+        filetypes=[
+            ("CSV Files", "*.csv")
+        ],
+        initialfile="VisionAI_Detection_History.csv"
+    )
+
+    if not file_path:
+        return
+
+    try:
+        with open(
+            file_path,
+            "w",
+            newline="",
+            encoding="utf-8-sig"
+        ) as file:
+
+            writer = csv.writer(file)
+
+            writer.writerow([
+                "Date & Time",
+                "Source",
+                "Total Objects",
+                "Object Statistics"
+            ])
+
+            for session in detection_history:
+
+                object_counts = session.get(
+                    "object_counts", {}
+                )
+
+                details = ", ".join(
+                    f"{name}: {count}"
+                    for name, count in object_counts.items()
+                )
+
+                writer.writerow([
+                    session.get("date_time", "Unknown"),
+                    session.get("source", "Unknown"),
+                    session.get("total_objects", 0),
+                    details
+                ])
+
+        print("Detection history exported successfully!")
+
+    except OSError as error:
+        print("Export failed:", error)
+
 
 
 # ================= HEADER =================
@@ -273,6 +364,30 @@ stats_label = tk.Label(
 )
 stats_label.pack(pady=4)
 
+tk.Label(
+    camera_frame,
+    textvariable=confidence_text,
+    font=("Arial", 10, "bold"),
+    fg=WHITE,
+    bg="#111111"
+).pack(pady=(8, 2))
+
+confidence_slider = tk.Scale(
+    camera_frame,
+    from_=10,
+    to=90,
+    orient="horizontal",
+    variable=confidence_var,
+    command=update_confidence,
+    bg="#111111",
+    fg=WHITE,
+    troughcolor="#303030",
+    highlightthickness=0,
+    length=300,
+    showvalue=True
+)
+confidence_slider.pack(pady=2)
+
 
 # ================= CAMERA CONTROLS =================
 
@@ -324,8 +439,6 @@ back_button = tk.Button(
     font=("Arial", 10, "bold"),
     bg=WHITE,
     fg="#080808",
-    activebackground="#D0D0D0",
-    activeforeground="#080808",
     relief="flat",
     cursor="hand2",
     padx=20,
@@ -333,9 +446,23 @@ back_button = tk.Button(
 )
 
 
-# ================= VIDEO / IMAGE DETECTION SCREEN =================
+# ================= VIDEO / IMAGE SCREEN =================
 
 detection_frame = tk.Frame(main, bg="#111111")
+
+# Back button is placed at the TOP so it remains visible.
+detection_back_button = tk.Button(
+    detection_frame,
+    text="BACK TO MENU",
+    font=("Arial", 10, "bold"),
+    bg=WHITE,
+    fg=BG,
+    relief="flat",
+    cursor="hand2",
+    padx=20,
+    pady=8
+)
+detection_back_button.pack(pady=5)
 
 preview_label = tk.Label(
     detection_frame,
@@ -374,13 +501,34 @@ detection_stats = tk.Label(
 )
 detection_stats.pack(pady=3)
 
+tk.Label(
+    detection_frame,
+    textvariable=confidence_text,
+    font=("Arial", 10, "bold"),
+    fg=WHITE,
+    bg="#111111"
+).pack(pady=(8, 2))
+
+detection_confidence_slider = tk.Scale(
+    detection_frame,
+    from_=10,
+    to=90,
+    orient="horizontal",
+    variable=confidence_var,
+    command=update_confidence,
+    bg="#111111",
+    fg=WHITE,
+    troughcolor="#303030",
+    highlightthickness=0,
+    length=300,
+    showvalue=True
+)
+detection_confidence_slider.pack(pady=2)
+
 
 # ================= VIDEO CONTROLS =================
 
-video_controls = tk.Frame(
-    detection_frame,
-    bg="#111111"
-)
+video_controls = tk.Frame(detection_frame, bg="#111111")
 video_controls.pack(pady=10)
 
 video_start_button = tk.Button(
@@ -422,19 +570,6 @@ video_reset_button = tk.Button(
 )
 video_reset_button.pack(side="left", padx=5)
 
-detection_back_button = tk.Button(
-    detection_frame,
-    text="BACK TO MENU",
-    font=("Arial", 10, "bold"),
-    bg=WHITE,
-    fg=BG,
-    relief="flat",
-    cursor="hand2",
-    padx=20,
-    pady=8
-)
-detection_back_button.pack(pady=5)
-
 
 # ================= HISTORY SCREEN =================
 
@@ -443,30 +578,107 @@ history_frame = tk.Frame(main, bg=BG)
 history_frame.grid_rowconfigure(1, weight=1)
 history_frame.grid_columnconfigure(0, weight=1)
 
+history_topbar = tk.Frame(history_frame, bg=BG)
+history_topbar.grid(row=0, column=0, sticky="ew", padx=25, pady=15)
+
 history_heading = tk.Label(
-    history_frame,
+    history_topbar,
     text="DETECTION HISTORY",
     font=("Arial", 26, "bold"),
     fg=WHITE,
     bg=BG
 )
+history_heading.pack(side="left")
 
-history_heading.grid(
-    row=0,
-    column=0,
-    pady=15
+export_button = tk.Button(
+    history_topbar,
+    text="EXPORT HISTORY",
+    font=("Arial", 10, "bold"),
+    bg=WHITE,
+    fg=BG,
+    activebackground="#CCCCCC",
+    relief="flat",
+    cursor="hand2",
+    padx=15,
+    pady=9,
+    command=export_history
 )
+export_button.pack(side="right")
 
-history_content = tk.Frame(
-    history_frame,
-    bg=BG
-)
-
-history_content.grid(
+# Scrollable history container
+history_container = tk.Frame(history_frame, bg=BG)
+history_container.grid(
     row=1,
     column=0,
-    sticky="nsew"
+    sticky="nsew",
+    padx=15
 )
+
+history_canvas = tk.Canvas(
+    history_container,
+    bg=BG,
+    highlightthickness=0
+)
+
+history_scrollbar = tk.Scrollbar(
+    history_container,
+    orient="vertical",
+    command=history_canvas.yview
+)
+
+history_content = tk.Frame(history_canvas, bg=BG)
+
+history_content.bind(
+    "<Configure>",
+    lambda event: history_canvas.configure(
+        scrollregion=history_canvas.bbox("all")
+    )
+)
+
+history_canvas_window = history_canvas.create_window(
+    (0, 0),
+    window=history_content,
+    anchor="nw"
+)
+
+history_canvas.configure(
+    yscrollcommand=history_scrollbar.set
+)
+
+history_canvas.pack(
+    side="left",
+    fill="both",
+    expand=True
+)
+
+history_scrollbar.pack(
+    side="right",
+    fill="y"
+)
+
+history_canvas.bind(
+    "<Configure>",
+    lambda event: history_canvas.itemconfigure(
+        history_canvas_window,
+        width=event.width
+    )
+)
+
+
+def scroll_history(event):
+    history_canvas.yview_scroll(
+        int(-1 * (event.delta / 120)),
+        "units"
+    )
+
+
+def enable_history_scroll():
+    history_canvas.bind_all("<MouseWheel>", scroll_history)
+
+
+def disable_history_scroll():
+    history_canvas.unbind_all("<MouseWheel>")
+
 
 history_back_button = tk.Button(
     history_frame,
@@ -482,17 +694,12 @@ history_back_button = tk.Button(
     pady=8
 )
 
-history_back_button.grid(
-    row=2,
-    column=0,
-    pady=12
-)
+history_back_button.grid(row=2, column=0, pady=12)
 
 
 # ================= WEBCAM DETECTION =================
 
 def start_webcam():
-
     global cap, camera_running, camera_job
     global session_started_at, session_peak_stats, session_peak_total
 
@@ -500,16 +707,12 @@ def start_webcam():
         return
 
     if cap is None:
-
         cap = cv2.VideoCapture(0)
 
         if not cap.isOpened():
-
             print("Cannot access webcam")
-
             cap.release()
             cap = None
-
             status.configure(text="● CAMERA NOT AVAILABLE")
             return
 
@@ -529,7 +732,6 @@ def start_webcam():
 
 
 def pause_webcam():
-
     global camera_running, camera_job
 
     if not camera_running:
@@ -538,10 +740,8 @@ def pause_webcam():
     camera_running = False
 
     if camera_job is not None:
-
         try:
             root.after_cancel(camera_job)
-
         except tk.TclError:
             pass
 
@@ -550,38 +750,27 @@ def pause_webcam():
     start_button.configure(state="normal")
     stop_button.configure(state="disabled")
 
-    stats_label.configure(
-        text="Detection paused."
-    )
+    stats_label.configure(text="Detection paused.")
 
 
 def reset_webcam():
-
     global session_peak_stats, session_peak_total
 
     session_peak_stats = Counter()
     session_peak_total = 0
 
-    counter_label.configure(
-        text="Total Objects: 0"
-    )
-
-    stats_label.configure(
-        text="Statistics reset."
-    )
+    counter_label.configure(text="Total Objects: 0")
+    stats_label.configure(text="Statistics reset.")
 
 
 def stop_webcam():
-
     global cap, camera_running, camera_job
 
     camera_running = False
 
     if camera_job is not None:
-
         try:
             root.after_cancel(camera_job)
-
         except tk.TclError:
             pass
 
@@ -590,7 +779,6 @@ def stop_webcam():
     save_current_session()
 
     if cap is not None:
-
         cap.release()
         cap = None
 
@@ -600,7 +788,6 @@ def stop_webcam():
         image="",
         text="Camera Feed Will Appear Here"
     )
-
     camera_label.imgtk = None
 
     counter_label.configure(text="Total Objects: 0")
@@ -611,6 +798,10 @@ def stop_webcam():
 
     back_button.pack_forget()
 
+    show_menu()
+
+
+def show_menu():
     heading.pack(pady=(35, 10))
     subtitle.pack(pady=(0, 20))
     status.pack(pady=(0, 20))
@@ -621,7 +812,6 @@ def stop_webcam():
 
 
 def open_webcam():
-
     heading.pack_forget()
     subtitle.pack_forget()
     status.pack_forget()
@@ -635,7 +825,6 @@ def open_webcam():
 
 
 def update_frame():
-
     global cap, camera_running, camera_job, session_peak_total
 
     camera_job = None
@@ -646,15 +835,17 @@ def update_frame():
     ret, frame = cap.read()
 
     if not ret:
-
         stop_webcam()
         return
 
     try:
+        results = model.predict(
+            frame,
+            conf=CONFIDENCE_THRESHOLD,
+            verbose=False
+        )
 
-        results = model.predict(frame, verbose=False)
         annotated_frame = results[0].plot()
-
         object_count = len(results[0].boxes)
 
         counter_label.configure(
@@ -669,7 +860,6 @@ def update_frame():
         object_stats = Counter(class_names)
 
         for name, count in object_stats.items():
-
             session_peak_stats[name] = max(
                 session_peak_stats[name],
                 count
@@ -704,32 +894,21 @@ def update_frame():
             cv2.COLOR_BGR2RGB
         )
 
-        frame_rgb = cv2.resize(
-            frame_rgb,
-            (560, 315)
-        )
+        frame_rgb = cv2.resize(frame_rgb, (560, 315))
 
         img = Image.fromarray(frame_rgb)
         imgtk = ImageTk.PhotoImage(image=img)
 
         camera_label.imgtk = imgtk
-        camera_label.configure(
-            image=imgtk,
-            text=""
-        )
+        camera_label.configure(image=imgtk, text="")
 
     except Exception as error:
-
         print("Detection error:", error)
         stop_webcam()
         return
 
     if camera_running and cap is not None:
-
-        camera_job = root.after(
-            20,
-            update_frame
-        )
+        camera_job = root.after(20, update_frame)
 
 
 # ================= CONTROL CONNECTIONS =================
@@ -737,7 +916,6 @@ def update_frame():
 start_button.configure(command=start_webcam)
 stop_button.configure(command=pause_webcam)
 reset_button.configure(command=reset_webcam)
-
 back_button.configure(command=stop_webcam)
 
 
@@ -780,8 +958,9 @@ history_button = tk.Button(
     width=30,
     pady=12
 )
-
 history_button.pack(pady=20)
+
+#
 
 
 # ================= HISTORY DISPLAY =================
@@ -792,7 +971,6 @@ def refresh_history():
         widget.destroy()
 
     if not detection_history:
-
         tk.Label(
             history_content,
             text="No detection history available yet.",
@@ -801,9 +979,13 @@ def refresh_history():
             bg=BG
         ).pack(pady=30)
 
+        history_canvas.configure(scrollregion=(0, 0, 0, 0))
         return
 
-    for index, session in enumerate(reversed(detection_history), start=1):
+    for index, session in enumerate(
+        reversed(detection_history),
+        start=1
+    ):
 
         card = tk.Frame(
             history_content,
@@ -855,7 +1037,10 @@ def refresh_history():
 
         tk.Label(
             card,
-            text=f"Object Statistics: {details if details else 'No objects detected'}",
+            text=(
+                f"Object Statistics: "
+                f"{details if details else 'No objects detected'}"
+            ),
             font=("Arial", 10),
             fg="#00FF88",
             bg=CARD,
@@ -863,11 +1048,18 @@ def refresh_history():
             justify="left"
         ).pack(anchor="w", pady=3)
 
+    history_content.update_idletasks()
+
+    history_canvas.configure(
+        scrollregion=history_canvas.bbox("all")
+    )
+
+    history_canvas.yview_moveto(0)
+
 
 # ================= HISTORY NAVIGATION =================
 
 def open_history():
-
     heading.pack_forget()
     subtitle.pack_forget()
     status.pack_forget()
@@ -876,25 +1068,15 @@ def open_history():
 
     refresh_history()
 
-    history_frame.pack(
-        fill="both",
-        expand=True
-    )
+    history_frame.pack(fill="both", expand=True)
+    enable_history_scroll()
 
 
 def close_history():
-
+    disable_history_scroll()
     history_frame.pack_forget()
 
-    heading.pack(pady=(35, 10))
-    subtitle.pack(pady=(0, 20))
-    status.pack(pady=(0, 20))
-    cards_frame.pack(pady=5)
-    history_button.pack(pady=20)
-
-    status.configure(
-        text="● SYSTEM READY"
-    )
+    show_menu()
 
 
 history_button.configure(command=open_history)
@@ -904,7 +1086,6 @@ history_back_button.configure(command=close_history)
 # ================= VIDEO DETECTION =================
 
 def save_video_session():
-
     global video_started_at
     global video_peak_stats, video_peak_total
 
@@ -926,9 +1107,10 @@ def save_video_session():
 
 
 def upload_video():
-
-    global video_cap, video_path, video_fps
+    global video_cap, video_path, video_fps, video_frame_index
     global video_started_at, video_peak_stats, video_peak_total
+    global video_generation
+    global video_latest_boxes, video_latest_stats, video_latest_total
 
     selected_path = filedialog.askopenfilename(
         title="Select a Video",
@@ -940,28 +1122,27 @@ def upload_video():
     if not selected_path:
         return
 
-    # Release previous video if one exists
     if video_cap is not None:
-
         video_cap.release()
         video_cap = None
 
     video_path = selected_path
+    video_frame_index = 0
 
-    # Open selected video
+    with video_state_lock:
+        video_generation += 1
+        video_latest_boxes = []
+        video_latest_stats = {}
+        video_latest_total = 0
+
     video_cap = cv2.VideoCapture(video_path)
 
-    # Check whether video opened successfully
     if not video_cap.isOpened():
-
         print("Cannot open video")
-
         video_cap.release()
         video_cap = None
-
         return
 
-    # Get original video FPS
     video_fps = video_cap.get(cv2.CAP_PROP_FPS)
 
     if video_fps <= 0:
@@ -991,27 +1172,19 @@ def upload_video():
         image="",
         text="Video ready. Press START."
     )
-
     display_label.imgtk = None
 
-    detection_counter.configure(
-        text="Total Objects: 0"
-    )
-
-    detection_stats.configure(
-        text="Waiting for detections..."
-    )
+    detection_counter.configure(text="Total Objects: 0")
+    detection_stats.configure(text="Waiting for detections...")
 
     video_start_button.configure(state="normal")
     video_pause_button.configure(state="disabled")
 
-    # Start video automatically
     start_video()
 
 
 def start_video():
-
-    global video_running, video_job
+    global video_running
 
     if video_cap is None or video_running:
         return
@@ -1025,19 +1198,19 @@ def start_video():
 
 
 def pause_video():
-
-    global video_running, video_job
+    global video_running, video_job, video_generation
 
     if not video_running:
         return
 
     video_running = False
 
-    if video_job is not None:
+    with video_state_lock:
+        video_generation += 1
 
+    if video_job is not None:
         try:
             root.after_cancel(video_job)
-
         except tk.TclError:
             pass
 
@@ -1046,22 +1219,26 @@ def pause_video():
     video_start_button.configure(state="normal")
     video_pause_button.configure(state="disabled")
 
-    detection_stats.configure(
-        text="Video paused."
-    )
+    detection_stats.configure(text="Video paused.")
 
 
 def reset_video():
-
+    global video_latest_boxes, video_latest_stats, video_latest_total
     global video_peak_stats, video_peak_total
-    global video_started_at, video_running, video_job
+    global video_started_at, video_frame_index
 
     if video_cap is None:
         return
 
     pause_video()
 
+    with video_state_lock:
+        video_latest_boxes = []
+        video_latest_stats = {}
+        video_latest_total = 0
+
     video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    video_frame_index = 0
 
     video_peak_stats = Counter()
     video_peak_total = 0
@@ -1070,27 +1247,92 @@ def reset_video():
         "%Y-%m-%d %H:%M:%S"
     )
 
-    detection_counter.configure(
-        text="Total Objects: 0"
-    )
-
-    detection_stats.configure(
-        text="Statistics reset."
-    )
+    detection_counter.configure(text="Total Objects: 0")
+    detection_stats.configure(text="Statistics reset.")
 
     display_label.configure(
         image="",
         text="Video reset. Press START."
     )
-
     display_label.imgtk = None
 
 
-def update_video_frame():
+def run_video_inference(frame_copy, generation):
+    global video_worker_busy
+    global video_latest_boxes, video_latest_stats, video_latest_total
+    global video_result_version
 
+    try:
+        results = model.predict(
+            frame_copy,
+            imgsz=416,
+            conf=CONFIDENCE_THRESHOLD,
+            verbose=False
+        )
+
+        result = results[0]
+
+        boxes = []
+        class_names = []
+
+        for box in result.boxes:
+            x1, y1, x2, y2 = map(
+                int,
+                box.xyxy[0].tolist()
+            )
+
+            class_id = int(box.cls[0])
+            confidence = float(box.conf[0])
+            label = model.names[class_id]
+
+            boxes.append(
+                (x1, y1, x2, y2, label, confidence)
+            )
+
+            class_names.append(label)
+
+        object_stats = dict(Counter(class_names))
+
+        with video_state_lock:
+            if generation == video_generation:
+                video_latest_boxes = boxes
+                video_latest_stats = object_stats
+                video_latest_total = len(boxes)
+                video_result_version += 1
+
+    except Exception as error:
+        print("Background video detection error:", error)
+
+    finally:
+        with video_state_lock:
+            video_worker_busy = False
+
+
+def submit_video_inference(frame):
+    global video_worker_busy
+
+    with video_state_lock:
+        if video_worker_busy:
+            return
+
+        video_worker_busy = True
+        generation = video_generation
+
+    worker = threading.Thread(
+        target=run_video_inference,
+        args=(frame.copy(), generation),
+        daemon=True
+    )
+
+    worker.start()
+
+
+def update_video_frame():
     global video_running, video_job
     global video_peak_stats, video_peak_total
+    global video_frame_index, video_displayed_result_version
 
+    start_time = time.perf_counter()
     video_job = None
 
     if not video_running or video_cap is None:
@@ -1099,7 +1341,6 @@ def update_video_frame():
     ret, frame = video_cap.read()
 
     if not ret:
-
         video_running = False
 
         video_start_button.configure(state="normal")
@@ -1110,26 +1351,22 @@ def update_video_frame():
         detection_stats.configure(
             text="Video playback completed."
         )
-
         return
 
-    try:
+    video_frame_index += 1
 
-        results = model.predict(frame, verbose=False)
+    submit_video_inference(frame)
 
-        annotated_frame = results[0].plot()
+    with video_state_lock:
+        boxes = list(video_latest_boxes)
+        object_stats = dict(video_latest_stats)
+        object_count = video_latest_total
+        result_version = video_result_version
 
-        object_count = len(results[0].boxes)
-
-        class_names = [
-            model.names[int(box.cls[0])]
-            for box in results[0].boxes
-        ]
-
-        object_stats = Counter(class_names)
+    if result_version != video_displayed_result_version:
+        video_displayed_result_version = result_version
 
         for name, count in object_stats.items():
-
             video_peak_stats[name] = max(
                 video_peak_stats[name],
                 count
@@ -1153,38 +1390,66 @@ def update_video_frame():
             text=stats_text if stats_text else "No objects detected"
         )
 
+    annotated_frame = frame.copy()
+
+    for x1, y1, x2, y2, label, confidence in boxes:
+        cv2.rectangle(
+            annotated_frame,
+            (x1, y1),
+            (x2, y2),
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            annotated_frame,
+            f"{label} {confidence:.2f}",
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 0),
+            2
+        )
+
+    cv2.putText(
+        annotated_frame,
+        f"Objects Count: {object_count}",
+        (20, 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 255, 0),
+        2
+    )
+
+    try:
         frame_rgb = cv2.cvtColor(
             annotated_frame,
             cv2.COLOR_BGR2RGB
         )
 
-        frame_rgb = cv2.resize(
-            frame_rgb,
-            (640, 360)
-        )
+        frame_rgb = cv2.resize(frame_rgb, (640, 360))
 
         img = Image.fromarray(frame_rgb)
         imgtk = ImageTk.PhotoImage(image=img)
 
         display_label.imgtk = imgtk
-        display_label.configure(
-            image=imgtk,
-            text=""
-        )
+        display_label.configure(image=imgtk, text="")
 
     except Exception as error:
-
-        print("Video detection error:", error)
-
+        print("Video display error:", error)
         pause_video()
         return
 
-    # Schedule next frame according to video FPS
     if video_running:
+        processing_time = (
+            time.perf_counter() - start_time
+        ) * 1000
+
+        target_frame_time = 1000 / video_fps
 
         frame_delay = max(
             1,
-            int(1000 / video_fps)
+            int(target_frame_time - processing_time)
         )
 
         video_job = root.after(
@@ -1194,27 +1459,25 @@ def update_video_frame():
 
 
 def close_video():
-
     global video_cap, video_running, video_job
+    global video_latest_boxes, video_latest_stats, video_latest_total
 
     pause_video()
+
+    with video_state_lock:
+        video_latest_boxes = []
+        video_latest_stats = {}
+        video_latest_total = 0
 
     save_video_session()
 
     if video_cap is not None:
-
         video_cap.release()
         video_cap = None
 
     detection_frame.pack_forget()
 
-    heading.pack(pady=(35, 10))
-    subtitle.pack(pady=(0, 20))
-    status.pack(pady=(0, 20))
-    cards_frame.pack(pady=5)
-    history_button.pack(pady=20)
-
-    status.configure(text="● SYSTEM READY")
+    show_menu()
 
 
 detection_back_button.configure(command=close_video)
@@ -1244,10 +1507,13 @@ def upload_image():
         print("Cannot open image")
         return
 
-    results = model.predict(frame, verbose=False)
+    results = model.predict(
+        frame,
+        conf=CONFIDENCE_THRESHOLD,
+        verbose=False
+    )
 
     annotated_frame = results[0].plot()
-
     object_count = len(results[0].boxes)
 
     class_names = [
@@ -1334,20 +1600,14 @@ def close_image():
 
     display_label.imgtk = None
 
-    heading.pack(pady=(35, 10))
-    subtitle.pack(pady=(0, 20))
-    status.pack(pady=(0, 20))
-    cards_frame.pack(pady=5)
-    history_button.pack(pady=20)
-
-    status.configure(text="● SYSTEM READY")
+    show_menu()
 
 
 # ================= BUTTON CONNECTIONS =================
 
-webcam_btn.config(command=open_webcam)
-video_btn.config(command=upload_video)
-image_btn.config(command=upload_image)
+webcam_btn.configure(command=open_webcam)
+video_btn.configure(command=upload_video)
+image_btn.configure(command=upload_image)
 
 
 # ================= FOOTER =================
@@ -1370,17 +1630,15 @@ footer_text.pack(pady=18)
 
 def close_application():
 
+    global video_generation
     global cap, camera_running, camera_job
     global video_cap, video_running, video_job
 
-    # Stop webcam
     camera_running = False
 
     if camera_job is not None:
-
         try:
             root.after_cancel(camera_job)
-
         except tk.TclError:
             pass
 
@@ -1389,18 +1647,17 @@ def close_application():
     save_current_session()
 
     if cap is not None:
-
         cap.release()
         cap = None
 
-    # Stop video
     video_running = False
 
-    if video_job is not None:
+    with video_state_lock:
+        video_generation += 1
 
+    if video_job is not None:
         try:
             root.after_cancel(video_job)
-
         except tk.TclError:
             pass
 
@@ -1409,12 +1666,10 @@ def close_application():
     save_video_session()
 
     if video_cap is not None:
-
         video_cap.release()
         video_cap = None
 
     cv2.destroyAllWindows()
-
     root.destroy()
 
 
